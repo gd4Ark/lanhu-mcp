@@ -2478,6 +2478,85 @@ class _ImageNotExistError(Exception):
         super().__init__(f"Image not exist (code=10009), doc_id={doc_id}")
 
 
+def _dds_px(value) -> Optional[int]:
+    """DDS style 数值转整数像素；空值或非法值返回 None。"""
+    try:
+        return int(round(float(value)))
+    except (TypeError, ValueError):
+        return None
+
+
+def _extract_dds_slices(schema: dict) -> list[dict]:
+    """
+    从 DDS schema 中提取 lanhuimage 节点（切图）。
+
+    图片地址优先取 props.src（公开 PNG），兼容 data.value；
+    尺寸和位置取 style（1x 逻辑像素），缺失时回退 props.style / rowDims。
+    """
+    slices: list[dict] = []
+
+    def walk(node: dict, parent_path: str = ""):
+        if not isinstance(node, dict):
+            return
+
+        node_name = node.get("eleName") or node.get("id") or "layer"
+        current_path = f"{parent_path}/{node_name}" if parent_path else node_name
+
+        if node.get("type") == "lanhuimage":
+            props = node.get("props") or {}
+            style = node.get("style") or {}
+            prop_style = props.get("style") or {}
+            row_dims = node.get("rowDims") or {}
+            download_url = props.get("src") or (node.get("data") or {}).get("value")
+
+            if download_url:
+                width = _dds_px(style.get("width"))
+                if width is None:
+                    width = _dds_px(prop_style.get("width"))
+                if width is None:
+                    width = _dds_px(row_dims.get("width"))
+                height = _dds_px(style.get("height"))
+                if height is None:
+                    height = _dds_px(prop_style.get("height"))
+                if height is None:
+                    height = _dds_px(row_dims.get("height"))
+
+                size_str = (
+                    f"{width}x{height}"
+                    if width is not None and height is not None
+                    else "unknown"
+                )
+                slice_info = {
+                    "id": node.get("id"),
+                    "name": node_name,
+                    "type": "lanhuimage",
+                    "download_url": download_url,
+                    "size": size_str,
+                    "format": "png",
+                    "layer_path": current_path,
+                }
+
+                x = _dds_px(style.get("left"))
+                if x is None:
+                    x = _dds_px(row_dims.get("left"))
+                y = _dds_px(style.get("top"))
+                if y is None:
+                    y = _dds_px(row_dims.get("top"))
+                if x is not None or y is not None:
+                    slice_info["position"] = {
+                        "x": x if x is not None else 0,
+                        "y": y if y is not None else 0,
+                    }
+
+                slices.append(slice_info)
+
+        for child in node.get("children") or []:
+            walk(child, current_path)
+
+    walk(schema or {})
+    return slices
+
+
 class LanhuExtractor:
     """蓝湖提取器"""
 
@@ -3288,6 +3367,35 @@ class LanhuExtractor:
         Returns:
             包含切图列表和详细信息的字典
         """
+        # DDS 设计稿：网页通过 /api/project/images（复数）列出画板，切图节点在 DDS schema 的
+        # lanhuimage 中。非 DDS 稿或 DDS 不可用时回退下方 Sketch/Figma/PS 解析。
+        try:
+            images = await self._fetch_project_images(project_id, team_id)
+            target_image = next((img for img in images if img.get("id") == image_id), None)
+            if target_image:
+                version_id = target_image.get("latest_version")
+                if not version_id:
+                    raise Exception("该设计图无 latest_version")
+                schema = await self._fetch_dds_schema(version_id)
+                dds_slices = _extract_dds_slices(schema)
+                if dds_slices:
+                    version_num = target_image.get("last_version_num")
+                    return {
+                        'design_id': image_id,
+                        'design_name': target_image.get('name'),
+                        'version': f"版本{version_num}" if version_num is not None else version_id,
+                        'slice_scale': 1,
+                        'source': 'dds',
+                        'canvas_size': {
+                            'width': target_image.get('width'),
+                            'height': target_image.get('height')
+                        },
+                        'total_slices': len(dds_slices),
+                        'slices': dds_slices
+                    }
+        except Exception:
+            pass
+
         # 1. 获取设计图详情
         url = f"{BASE_URL}/api/project/image"
         params = {
@@ -3665,13 +3773,15 @@ class LanhuExtractor:
             'slices': slices
         }
 
-    async def _get_version_id_by_image_id(self, project_id: str, team_id: str = None, image_id: str = None) -> str:
-        """通过 multi_info 按 image_id 获取 version_id（与 lanhu-html-converter-mcp 一致）"""
-        url = f"{BASE_URL}/api/project/multi_info"
+    async def _fetch_project_images(self, project_id: str, team_id: str = None) -> list:
+        """调用 /api/project/images（复数）获取画板列表（与网页设计列表同源）。"""
+        url = f"{BASE_URL}/api/project/images"
         params = {
             "project_id": project_id,
-            "img_limit": 500,
-            "detach": 1,
+            "dds_status": 1,
+            "position": 1,
+            "show_cb_src": 1,
+            "comment": 1,
         }
         if team_id:
             params["team_id"] = team_id
@@ -3679,25 +3789,60 @@ class LanhuExtractor:
         response.raise_for_status()
         data = response.json()
         if data.get("code") != "00000":
-            raise Exception(f"multi_info 失败: {data.get('msg', '未知错误')}")
-        images = (data.get("result") or {}).get("images") or []
-        for img in images:
-            if img.get("id") == image_id:
-                vid = img.get("latest_version")
-                if vid:
-                    return vid
-                raise Exception("该设计图无 latest_version")
-        raise Exception(f"未找到 image_id={image_id} 的设计图")
+            raise Exception(f"/api/project/images 失败: {data.get('msg', '未知错误')}")
+        return (data.get("data") or {}).get("images") or []
+
+    async def _get_version_id_by_image_id(self, project_id: str, team_id: str = None, image_id: str = None) -> str:
+        """按 image_id 获取 version_id；multi_info 失败（如 418）时回退 /api/project/images。"""
+        try:
+            url = f"{BASE_URL}/api/project/multi_info"
+            params = {
+                "project_id": project_id,
+                "img_limit": 500,
+                "detach": 1,
+            }
+            if team_id:
+                params["team_id"] = team_id
+            response = await self.client.get(url, params=params)
+            response.raise_for_status()
+            data = response.json()
+            if data.get("code") != "00000":
+                raise Exception(f"multi_info 失败: {data.get('msg', '未知错误')}")
+            images = (data.get("result") or {}).get("images") or []
+            for img in images:
+                if img.get("id") == image_id:
+                    vid = img.get("latest_version")
+                    if vid:
+                        return vid
+                    raise Exception("该设计图无 latest_version")
+            raise Exception(f"未找到 image_id={image_id} 的设计图")
+        except Exception as multi_info_error:
+            try:
+                images = await self._fetch_project_images(project_id, team_id)
+            except Exception as images_error:
+                raise Exception(
+                    f"获取 version_id 失败: multi_info={multi_info_error}; "
+                    f"/api/project/images={images_error}"
+                )
+            for img in images:
+                if img.get("id") == image_id:
+                    vid = img.get("latest_version")
+                    if vid:
+                        return vid
+                    raise Exception("该设计图无 latest_version")
+            raise Exception(f"未找到 image_id={image_id} 的设计图")
 
     async def _fetch_dds_schema(self, version_id: str) -> dict:
         """调用 DDS store_schema_revise 获取 data_resource_url，再拉取 schema JSON（与 lanhu-html-converter-mcp 一致）"""
-        # DDS 使用 Basic 认证：base64("<user_token>:")。旧代码写死 "undefined:" 会被 DDS 判定未登录。
+        # DDS 使用 Basic 认证：base64("<user_token>:")。缺少 user_token 时直接报错，
+        # 避免落到 "undefined:" 后被 DDS 当作未登录而返回含糊错误。
         token_match = re.search(r"user_token=([^;]+)", DDS_COOKIE or "")
-        basic_token = (
-            base64.b64encode(f"{token_match.group(1)}:".encode()).decode()
-            if token_match
-            else "dW5kZWZpbmVkOg=="
-        )
+        if not token_match:
+            raise Exception(
+                "DDS_COOKIE 缺少 user_token：DDS store_schema_revise 需要包含 user_token 的 Cookie，"
+                "请在 .env 中配置 DDS_COOKIE"
+            )
+        basic_token = base64.b64encode(f"{token_match.group(1)}:".encode()).decode()
         dds_headers = {
             "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
             "Accept": "application/json, text/plain, */*",

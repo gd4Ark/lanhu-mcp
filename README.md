@@ -205,7 +205,15 @@ export LANHU_COOKIE="your_lanhu_cookie_here"
 
 > 💡 获取 Cookie：登录蓝湖网页版，打开浏览器开发者工具，从请求头中复制 Cookie
 
-2. **配置飞书机器人**（可选）
+2. **设置 DDS Cookie**（可选，DDS schema 设计稿需要）
+
+```bash
+export DDS_COOKIE="your_dds_cookie_here"
+```
+
+> DDS 接口用 Cookie 中的 `user_token` 生成 Basic 认证。未配置 `DDS_COOKIE` 时沿用 `LANHU_COOKIE`；如果该 Cookie 不含 DDS 可用的 `user_token`，DDS schema 解析会失败并自动回退到 Sketch/Figma/PS 解析。缺少 `user_token` 时服务会明确报错 `DDS_COOKIE 缺少 user_token`。
+
+3. **配置飞书机器人**（可选）
 
 **方式一：环境变量（推荐，支持 Docker）**
 ```bash
@@ -218,11 +226,11 @@ export FEISHU_WEBHOOK_URL="https://open.feishu.cn/open-apis/bot/v2/hook/your-web
 DEFAULT_FEISHU_WEBHOOK = "https://open.feishu.cn/open-apis/bot/v2/hook/your-webhook-url"
 ```
 
-3. **配置用户信息映射**（可选）
+4. **配置用户信息映射**（可选）
 
 更新 `FEISHU_USER_ID_MAP` 字典以支持 @提醒功能。
 
-4. **其他环境变量**（可选）
+5. **其他环境变量**（可选）
 
 ```bash
 # 服务器配置
@@ -373,6 +381,10 @@ AI 会自动：
 2. 选择合适的输出目录
 3. 生成语义化文件名
 4. 批量下载切图
+
+### DDS 设计稿切图
+
+DDS（schema）稿的切图不在 Sketch/Figma 图层里，而是 schema 中的 `lanhuimage` 节点。`lanhu_get_design_slices` 会优先调用 `/api/project/images`（复数）定位画板的最新版本，再通过 DDS `store_schema_revise` 拉取 schema，输出每个图片节点的名称、下载地址（公开 PNG）、尺寸、位置和图层路径。DDS 不可用或 schema 中没有图片节点时，会自动回退到原有的 Sketch/Figma/PS 解析路径。
 
 ### 团队留言
 
