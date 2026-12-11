@@ -3691,12 +3691,19 @@ class LanhuExtractor:
 
     async def _fetch_dds_schema(self, version_id: str) -> dict:
         """调用 DDS store_schema_revise 获取 data_resource_url，再拉取 schema JSON（与 lanhu-html-converter-mcp 一致）"""
+        # DDS 使用 Basic 认证：base64("<user_token>:")。旧代码写死 "undefined:" 会被 DDS 判定未登录。
+        token_match = re.search(r"user_token=([^;]+)", DDS_COOKIE or "")
+        basic_token = (
+            base64.b64encode(f"{token_match.group(1)}:".encode()).decode()
+            if token_match
+            else "dW5kZWZpbmVkOg=="
+        )
         dds_headers = {
             "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
             "Accept": "application/json, text/plain, */*",
             "Referer": "https://dds.lanhuapp.com/",
             "Cookie": DDS_COOKIE,
-            "Authorization": "Basic dW5kZWZpbmVkOg==",
+            "Authorization": f"Basic {basic_token}",
         }
         async with httpx.AsyncClient(timeout=HTTP_TIMEOUT, headers=dds_headers, follow_redirects=True) as dds_client:
             rev_url = f"{DDS_BASE_URL}/api/dds/image/store_schema_revise"
